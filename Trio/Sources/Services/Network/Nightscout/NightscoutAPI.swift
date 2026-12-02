@@ -1,6 +1,7 @@
 import Combine
 import CommonCrypto
 import Foundation
+import JavaScriptCore
 import Swinject
 
 class NightscoutAPI {
@@ -63,7 +64,136 @@ extension NightscoutAPI {
             .map { _ in () }
             .eraseToAnyPublisher()
     }
+	private static func postJSON(
+        _ encodedBody: Data,
+        path: String,
+        targetURL: URL,
+        secret: String?,
+        timeout: TimeInterval
+    ) async throws {
+        var components = URLComponents()
+        components.scheme = targetURL.scheme
+        components.host = targetURL.host
+        components.port = targetURL.port
+        components.path = path
 
+        guard let requestURL = components.url else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: requestURL)
+        request.timeoutInterval = timeout
+        request.httpMethod = "POST"
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = encodedBody
+
+        if let secret = secret?.nonEmpty {
+            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
+        }
+
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse, 200 ..< 300 ~= httpResponse.statusCode else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    private func fanoutUpload(
+        _ encodedBody: Data,
+        path: String,
+        label: String
+    ) async throws {
+        let targets = NightscoutUploadTarget.makeUploadTargets(
+            primaryURL: url,
+            primarySecret: secret ?? ""
+        )
+        let timeout = Config.timeout
+        let uploader = NightscoutFanoutUploader { target, data in
+            try await Self.postJSON(
+                data,
+                path: path,
+                targetURL: target.url,
+                secret: target.apiSecret,
+                timeout: timeout
+            )
+        }
+
+        do {
+            try await uploader.upload(payload: encodedBody, to: targets)
+        } catch NightscoutUploadError.partialFailure(let failures) {
+            for failure in failures {
+                warning(
+                    .nightscout,
+                    "Nightscout \(label) upload failed for \(failure.target.label) (\(failure.target.url))",
+                    error: failure.error
+                )
+            }
+            if let firstError = failures.first?.error {
+                throw firstError
+            }
+        }
+    }
+
+    func uploadTreatments(_ treatments: [NightscoutTreatment]) async throws {
+        let encodedBody: Data
+        do {
+            encodedBody = try JSONCoding.encoder.encode(treatments)
+        } catch {
+            debug(.nightscout, "Encoding treatments for upload failed")
+            throw error
+        }
+
+        try await fanoutUpload(encodedBody, path: Config.treatmentsPath, label: "treatments")
+    }
+
+    func uploadGlucose(_ glucose: [BloodGlucose]) async throws {
+        let encodedBody: Data
+        do {
+            encodedBody = try JSONCoding.encoder.encode(glucose)
+        } catch {
+            debug(.nightscout, "Encoding glucose for upload failed")
+            throw error
+        }
+
+        try await fanoutUpload(encodedBody, path: Config.uploadEntriesPath, label: "glucose")
+    }
+
+    func uploadDeviceStatus(_ status: NightscoutStatus) async throws {
+        let encodedBody: Data
+        do {
+            encodedBody = try JSONCoding.encoder.encode(status)
+        } catch {
+            debug(.nightscout, "Encoding device status for upload failed")
+            throw error
+        }
+
+        try await fanoutUpload(encodedBody, path: Config.statusPath, label: "device status")
+    }
+
+    func uploadProfile(_ profile: NightscoutProfileStore) async throws {
+        let encodedBody: Data
+        do {
+            encodedBody = try JSONCoding.encoder.encode(profile)
+        } catch {
+            debug(.nightscout, "Encoding profile for upload failed")
+            throw error
+        }
+
+        try await fanoutUpload(encodedBody, path: Config.profilePath, label: "profile")
+    }
+
+    func uploadOverrides(_ overrides: [NightscoutExercise]) async throws {
+        let encodedBody: Data
+        do {
+            encodedBody = try JSONCoding.encoder.encode(overrides)
+        } catch {
+            debug(.nightscout, "Encoding overrides for upload failed")
+            throw error
+        }
+
+        try await fanoutUpload(encodedBody, path: Config.treatmentsPath, label: "overrides")
+    }
+	
     func fetchLastGlucose(sinceDate: Date? = nil) async throws -> [BloodGlucose] {
         var components = URLComponents()
         components.scheme = url.scheme
@@ -149,47 +279,6 @@ extension NightscoutAPI {
         }
         let carbs = try JSONCoding.decoder.decode([CarbsEntry].self, from: data)
         return carbs
-    }
-
-    /// Upper bound on treatments one `_id` lookup returns; covers a meal's whole series of carb equivalents.
-    static let objectIdLookupCount = 100
-
-    /// Query for the treatments uploaded with `id` == `localId` and created at or after `createdSince`.
-    static func objectIdLookupQueryItems(localId: String, createdSince: Date) -> [URLQueryItem] {
-        [
-            URLQueryItem(name: "find[id]", value: localId),
-            URLQueryItem(
-                name: "find[created_at][$gte]",
-                value: Formatter.iso8601withFractionalSeconds.string(from: createdSince)
-            ),
-            URLQueryItem(name: "count", value: String(objectIdLookupCount))
-        ]
-    }
-
-    /// The greatest `_id` among the treatments uploaded with `id` == `localId` and created at or after `createdSince`.
-    func fetchObjectId(forLocalId localId: String, createdSince: Date) async throws -> String? {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.treatmentsPath
-        components.queryItems = Self.objectIdLookupQueryItems(localId: localId, createdSince: createdSince)
-
-        var request = URLRequest(url: components.url!)
-        request.timeoutInterval = Config.timeout
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200 ... 299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        return NightscoutObjectIdCache.mappings(fromUploadResponse: data, localIds: [localId])
-            .compactMap { NightscoutObjectId($0.objectId) }
-            .max()?.value
     }
 
     func deleteCarbs(withId id: String) async throws {
@@ -325,153 +414,6 @@ extension NightscoutAPI {
         return tempTargets
     }
 
-    /// - Returns: the response body, the stored treatments as Nightscout echoes them.
-    @discardableResult func uploadTreatments(_ treatments: [NightscoutTreatment]) async throws -> Data {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.treatmentsPath
-
-        guard let requestURL = components.url else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: requestURL)
-        request.timeoutInterval = Config.timeout
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-
-        do {
-            let encodedBody = try JSONCoding.encoder.encode(treatments)
-            request.httpBody = encodedBody
-//            debugPrint("Payload treatments size: \(encodedBody.count) bytes")
-//            debugPrint(String(data: encodedBody, encoding: .utf8) ?? "Invalid payload")
-        } catch {
-            debug(.nightscout, "Encoding treatments for upload failed")
-            throw error
-        }
-        request.httpMethod = "POST"
-
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        // Check the response status code
-        guard let httpResponse = response as? HTTPURLResponse, 200 ..< 300 ~= httpResponse.statusCode else {
-            throw URLError(.badServerResponse)
-        }
-
-//        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
-        return data
-    }
-
-    func uploadGlucose(_ glucose: [BloodGlucose]) async throws {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.uploadEntriesPath
-
-        var request = URLRequest(url: components.url!)
-        request.timeoutInterval = Config.timeout
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-        do {
-            let encodedBody = try JSONCoding.encoder.encode(glucose)
-            request.httpBody = encodedBody
-//            debugPrint("Payload glucose size: \(encodedBody.count) bytes")
-//            debugPrint(String(data: encodedBody, encoding: .utf8) ?? "Invalid payload")
-        } catch {
-            debug(.nightscout, "Encoding glucose for upload failed")
-            throw error
-        }
-        request.httpMethod = "POST"
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-
-        // Check the response status code
-        guard let httpResponse = response as? HTTPURLResponse, 200 ..< 300 ~= httpResponse.statusCode else {
-            throw URLError(.badServerResponse)
-        }
-
-//        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
-    }
-
-    func uploadDeviceStatus(_ status: NightscoutStatus) async throws {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.statusPath
-
-        var request = URLRequest(url: components.url!)
-        request.timeoutInterval = Config.timeout
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-
-        do {
-            let encodedBody = try JSONCoding.encoder.encode(status)
-            request.httpBody = encodedBody
-//            debugPrint("Payload status size: \(encodedBody.count) bytes")
-//            debugPrint(String(data: encodedBody, encoding: .utf8) ?? "Invalid payload")
-        } catch {
-            debug(.nightscout, "Encoding device status for upload failed")
-            throw error
-        }
-
-        request.httpMethod = "POST"
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse, (200 ... 299).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-    }
-
-    func uploadProfile(_ profile: NightscoutProfileStore) async throws {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.profilePath
-
-        guard let url = components.url else {
-            throw URLError(.badURL)
-        }
-
-        var request = URLRequest(url: url)
-        request.timeoutInterval = Config.timeout
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-
-        do {
-            let encodedBody = try JSONCoding.encoder.encode(profile)
-            request.httpBody = encodedBody
-//            debugPrint("Payload profile upload size: \(encodedBody.count) bytes")
-//            debugPrint(String(data: encodedBody, encoding: .utf8) ?? "Invalid payload")
-        } catch {
-            debug(.nightscout, "Encoding profile for upload failed")
-            throw error
-        }
-        request.httpMethod = "POST"
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
-            throw URLError(.badServerResponse)
-        }
-    }
-
     /// The delete func is needed to force re-rendering of overrides with changed durations in Nightscout main chart
     /// since just updating durations in existing entries doesn't trigger re-rendering.
     func deleteNightscoutOverride(withCreatedAt createdAt: String) async throws {
@@ -506,42 +448,8 @@ extension NightscoutAPI {
         }
     }
 
-    func uploadOverrides(_ overrides: [NightscoutExercise]) async throws {
-        var components = URLComponents()
-        components.scheme = url.scheme
-        components.host = url.host
-        components.port = url.port
-        components.path = Config.treatmentsPath
-
-        var request = URLRequest(url: components.url!)
-        request.timeoutInterval = Config.timeout
-        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        if let secret = secret {
-            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
-        }
-        do {
-            let encodedBody = try JSONCoding.encoder.encode(overrides)
-            request.httpBody = encodedBody
-//            debugPrint("Payload glucose size: \(encodedBody.count) bytes")
-//            debugPrint(String(data: encodedBody, encoding: .utf8) ?? "Invalid payload")
-        } catch {
-            debug(.nightscout, "Encoding overrides for upload failed")
-            throw error
-        }
-        request.httpMethod = "POST"
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-
-        // Check the response status code
-        guard let httpResponse = response as? HTTPURLResponse, 200 ..< 300 ~= httpResponse.statusCode else {
-            throw URLError(.badServerResponse)
-        }
-
-//        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
-    }
-
-    func importSettings() async throws -> FetchedNightscoutProfileStore {
+    
+    func importSettings() async throws -> ScheduledNightscoutProfile {
         var components = URLComponents()
         components.scheme = url.scheme
         components.host = url.host
@@ -571,7 +479,7 @@ extension NightscoutAPI {
 
         let jsonDecoder = JSONCoding.decoder
         let fetchedProfileStore = try jsonDecoder.decode([FetchedNightscoutProfileStore].self, from: data)
-        guard let fetchedStore = fetchedProfileStore.first, fetchedStore.activeStoreKey != nil else {
+        guard let fetchedProfile = fetchedProfileStore.first?.store["default"] else {
             throw NSError(
                 domain: "ImportError",
                 code: 1,
@@ -579,7 +487,7 @@ extension NightscoutAPI {
             )
         }
 
-        return fetchedStore
+        return fetchedProfile
     }
 }
 
