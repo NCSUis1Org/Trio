@@ -38,7 +38,6 @@ class NightscoutAPI {
     private let service = NetworkService()
 
     @Injected() private var settingsManager: SettingsManager!
-    @Injected() private var keychain: Keychain!
 }
 
 extension NightscoutAPI {
@@ -107,8 +106,9 @@ extension NightscoutAPI {
     /// primary upload look failed (which would cause retries and duplicates on the primary).
     private func mirrorToSecondary(_ body: Data?, path: String, label: String) {
         guard let body else { return }
-        // Read at call time so a change made in the UI applies immediately.
-        guard let secondary = NightscoutUploadTarget.configuredSecondary(keychain: keychain),
+        // Read at call time so a change made in the UI applies immediately. NightscoutAPI is not an
+        // Injectable, so @Injected properties are never resolved here; use the keychain directly.
+        guard let secondary = NightscoutUploadTarget.configuredSecondary(keychain: BaseKeychain()),
               secondary.isEnabled,
               secondary.url.host != url.host
         else {
