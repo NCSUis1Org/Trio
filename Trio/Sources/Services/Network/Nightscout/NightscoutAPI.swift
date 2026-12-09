@@ -38,6 +38,7 @@ class NightscoutAPI {
     private let service = NetworkService()
 
     @Injected() private var settingsManager: SettingsManager!
+    @Injected() private var keychain: Keychain!
 }
 
 extension NightscoutAPI {
@@ -106,10 +107,14 @@ extension NightscoutAPI {
     /// primary upload look failed (which would cause retries and duplicates on the primary).
     private func mirrorToSecondary(_ body: Data?, path: String, label: String) {
         guard let body else { return }
-        let primaryHost = url.host
-        let targets = NightscoutUploadTarget.makeUploadTargets(primaryURL: nil, primarySecret: "")
-            .filter { $0.isEnabled && $0.url.host != primaryHost }
-        guard !targets.isEmpty else { return }
+        // Read at call time so a change made in the UI applies immediately.
+        guard let secondary = NightscoutUploadTarget.configuredSecondary(keychain: keychain),
+              secondary.isEnabled,
+              secondary.url.host != url.host
+        else {
+            return
+        }
+        let targets = [secondary]
         let timeout = Config.timeout
 
         Task.detached {
