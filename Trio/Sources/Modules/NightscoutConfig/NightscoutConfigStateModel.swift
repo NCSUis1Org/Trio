@@ -32,10 +32,18 @@ extension NightscoutConfig {
         @Published var maxBasal: Decimal = 2
         @Published var maxBolus: Decimal = 10
         @Published var isConnectedToNS: Bool = false
+        @Published var secondaryUrl = ""
+        @Published var secondarySecret = ""
+        @Published var secondaryMessage = ""
+        @Published var isTestingSecondary = false
+        @Published var isSecondaryConfigured = false
 
         override func subscribe() {
             url = keychain.getValue(String.self, forKey: Config.urlKey) ?? ""
             secret = keychain.getValue(String.self, forKey: Config.secretKey) ?? ""
+            secondaryUrl = keychain.getValue(String.self, forKey: Config.secondaryUrlKey) ?? ""
+            secondarySecret = keychain.getValue(String.self, forKey: Config.secondarySecretKey) ?? ""
+            isSecondaryConfigured = !secondaryUrl.isEmpty
             units = settingsManager.settings.units
             dia = settingsManager.pumpSettings.insulinActionCurve
             maxBasal = settingsManager.pumpSettings.maxBasal
@@ -165,9 +173,59 @@ extension NightscoutConfig {
             }
         }
 
+        /// Validates and tests the secondary (mirror) site, then stores it in the keychain.
+        func saveSecondary() {
+            var urlString = secondaryUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            while urlString.hasSuffix("/") {
+                urlString.removeLast()
+            }
+            secondaryUrl = urlString
+
+            guard let secondaryURL = URL(string: urlString), urlString.hasPrefix("https://") else {
+                secondaryMessage = "Invalid URL"
+                return
+            }
+            guard secondaryURL.host != URL(string: url)?.host else {
+                secondaryMessage = "The secondary site must be different from the primary site."
+                return
+            }
+
+            let secretValue = secondarySecret.trimmingCharacters(in: .whitespacesAndNewlines)
+            isTestingSecondary = true
+            secondaryMessage = ""
+
+            provider.checkConnection(url: secondaryURL, secret: secretValue.isEmpty ? nil : secretValue)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] completion in
+                    guard let self = self else { return }
+                    self.isTestingSecondary = false
+                    if case let .failure(error) = completion {
+                        self.secondaryMessage = "Error: \(error.localizedDescription)"
+                    }
+                } receiveValue: { [weak self] in
+                    guard let self = self else { return }
+                    self.keychain.setValue(urlString, forKey: Config.secondaryUrlKey)
+                    self.keychain.setValue(secretValue, forKey: Config.secondarySecretKey)
+                    self.secondarySecret = secretValue
+                    self.isSecondaryConfigured = true
+                    self.secondaryMessage = "Connected! Uploads will also be sent to this site."
+                }
+                .store(in: &lifetime)
+        }
+
+        func clearSecondary() {
+            keychain.removeObject(forKey: Config.secondaryUrlKey)
+            keychain.removeObject(forKey: Config.secondarySecretKey)
+            secondaryUrl = ""
+            secondarySecret = ""
+            secondaryMessage = ""
+            isSecondaryConfigured = false
+        }
+
         func delete() {
             keychain.removeObject(forKey: Config.urlKey)
             keychain.removeObject(forKey: Config.secretKey)
+            clearSecondary()
             NightscoutObjectIdStore.shared.snapshot()
             url = ""
             secret = ""
