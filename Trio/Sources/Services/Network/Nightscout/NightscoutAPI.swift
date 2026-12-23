@@ -64,6 +64,80 @@ extension NightscoutAPI {
             .eraseToAnyPublisher()
     }
 
+    // MARK: - Secondary site mirroring
+
+    /// POSTs an already-encoded body to a single Nightscout site.
+    private static func postJSON(
+        _ encodedBody: Data,
+        path: String,
+        targetURL: URL,
+        secret: String?,
+        timeout: TimeInterval
+    ) async throws {
+        var components = URLComponents()
+        components.scheme = targetURL.scheme
+        components.host = targetURL.host
+        components.port = targetURL.port
+        components.path = path
+
+        guard let requestURL = components.url else {
+            throw URLError(.badURL)
+        }
+
+        var request = URLRequest(url: requestURL)
+        request.timeoutInterval = timeout
+        request.httpMethod = "POST"
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = encodedBody
+
+        if let secret = secret?.nonEmpty {
+            request.addValue(secret.sha1(), forHTTPHeaderField: "api-secret")
+        }
+
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse, 200 ..< 300 ~= httpResponse.statusCode else {
+            throw URLError(.badServerResponse)
+        }
+    }
+
+    /// Best-effort copy of an upload that already succeeded on the primary site to the secondary site(s).
+    /// Never throws and never blocks the caller: a secondary failure is only logged, so it cannot make the
+    /// primary upload look failed (which would cause retries and duplicates on the primary).
+    private func mirrorToSecondary(_ body: Data?, path: String, label: String) {
+        guard let body else { return }
+        // Read at call time so a change made in the UI applies immediately. NightscoutAPI is not an
+        // Injectable, so @Injected properties are never resolved here; use the keychain directly.
+        guard let secondary = NightscoutUploadTarget.configuredSecondary(keychain: BaseKeychain()),
+              secondary.isEnabled,
+              secondary.url.host != url.host
+        else {
+            return
+        }
+        let targets = [secondary]
+        let timeout = Config.timeout
+
+        Task.detached {
+            for target in targets {
+                do {
+                    try await Self.postJSON(
+                        body,
+                        path: path,
+                        targetURL: target.url,
+                        secret: target.apiSecret,
+                        timeout: timeout
+                    )
+                } catch {
+                    warning(
+                        .nightscout,
+                        "Nightscout \(label) mirror upload failed for \(target.label) (\(target.url))",
+                        error: error
+                    )
+                }
+            }
+        }
+    }
+
     func fetchLastGlucose(sinceDate: Date? = nil) async throws -> [BloodGlucose] {
         var components = URLComponents()
         components.scheme = url.scheme
@@ -364,6 +438,8 @@ extension NightscoutAPI {
         }
 
 //        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
+        mirrorToSecondary(request.httpBody, path: Config.treatmentsPath, label: "treatments")
+
         return data
     }
 
@@ -399,7 +475,7 @@ extension NightscoutAPI {
             throw URLError(.badServerResponse)
         }
 
-//        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
+        mirrorToSecondary(request.httpBody, path: Config.uploadEntriesPath, label: "glucose")
     }
 
     func uploadDeviceStatus(_ status: NightscoutStatus) async throws {
@@ -434,6 +510,8 @@ extension NightscoutAPI {
         guard let httpResponse = response as? HTTPURLResponse, (200 ... 299).contains(httpResponse.statusCode) else {
             throw URLError(.badServerResponse)
         }
+
+        mirrorToSecondary(request.httpBody, path: Config.statusPath, label: "device status")
     }
 
     func uploadProfile(_ profile: NightscoutProfileStore) async throws {
@@ -470,6 +548,8 @@ extension NightscoutAPI {
         if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 200 {
             throw URLError(.badServerResponse)
         }
+
+        mirrorToSecondary(request.httpBody, path: Config.profilePath, label: "profile")
     }
 
     /// The delete func is needed to force re-rendering of overrides with changed durations in Nightscout main chart
@@ -538,7 +618,7 @@ extension NightscoutAPI {
             throw URLError(.badServerResponse)
         }
 
-//        debugPrint("Upload successful, response data: \(String(data: data, encoding: .utf8) ?? "No data")")
+        mirrorToSecondary(request.httpBody, path: Config.treatmentsPath, label: "overrides")
     }
 
     func importSettings() async throws -> FetchedNightscoutProfileStore {

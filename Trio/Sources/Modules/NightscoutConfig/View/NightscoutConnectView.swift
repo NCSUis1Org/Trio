@@ -70,6 +70,57 @@ struct NightscoutConnectView: View {
             ).listRowBackground(Color.chart)
 
             if state.isConnectedToNS {
+                Section(
+                    header: Text("Secondary Nightscout (mirror)"),
+                    footer: Text(
+                        "Uploads to your primary site are also sent to this site. Leave empty to turn mirroring off. Deleted or edited entries are not mirrored."
+                    ),
+                    content: {
+                        TextField("URL", text: $state.secondaryUrl)
+                            .disableAutocorrection(true)
+                            .textContentType(.URL)
+                            .autocapitalization(.none)
+                            .keyboardType(.URL)
+                        SecureField("API secret", text: $state.secondarySecret)
+                            .disableAutocorrection(true)
+                            .autocapitalization(.none)
+                            .textContentType(.password)
+                            .keyboardType(.asciiCapable)
+                        if state.secondaryMessage.isNotEmpty {
+                            Text(state.secondaryMessage)
+                        }
+                        if state.isTestingSecondary {
+                            HStack {
+                                Text("Testing...")
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                        Button {
+                            state.saveSecondary()
+                        } label: {
+                            Text(state.isSecondaryConfigured ? "Update Secondary" : "Save and Test Secondary")
+                                .font(.title3)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .buttonStyle(.bordered)
+                        .disabled(state.secondaryUrl.isEmpty || state.isTestingSecondary)
+                        if state.isSecondaryConfigured {
+                            Button(role: .destructive) {
+                                state.clearSecondary()
+                            } label: {
+                                Text("Remove Secondary")
+                                    .font(.title3)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .buttonStyle(.bordered)
+                            .tint(Color.loopRed)
+                        }
+                    }
+                ).listRowBackground(Color.chart)
+            }
+
+            if state.isConnectedToNS {
                 Section {
                     Button {
                         UIApplication.shared.open(URL(string: state.url)!, options: [:], completionHandler: nil)
